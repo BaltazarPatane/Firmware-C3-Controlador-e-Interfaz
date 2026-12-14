@@ -337,8 +337,8 @@ public:
         continue;
       }
       if (code(c.text, "M112") || code(c.text, "M410")) {
-        transmit(c, now, false);
         emergency_ = true;
+        if (!transmit(c, now, false)) return;
         fault(code(c.text, "M112")
                   ? "M112 enviado. Reiniciar Mega para recuperar"
                   : "M410 enviado. Reiniciar Mega para recuperar",
@@ -411,6 +411,7 @@ public:
       active_batch_ = 0;
       requires_reset_ = false;
       resume_deferred_ = false;
+      resend_sync_ = false;
       numbering_ = false;
       next_line_ = 1;
       paused_ = false;
@@ -574,6 +575,7 @@ public:
   }
   void fault(const std::string &reason, uint64_t now = 0) {
     stage_ = Stage::Fault;
+    position_.clear();
     reason_ = reason;
     resume_deferred_ = false;
     pause_stage_ = PauseStage::Running;
@@ -666,16 +668,17 @@ private:
     c.internal = true;
     transmit(c, now, n);
   }
-  void transmit(Command c, uint64_t now, bool n) {
+  bool transmit(Command c, uint64_t now, bool n) {
     if (n && next_line_ > 999999999) {
       fault("Limite de numeracion", now);
-      return;
+      return false;
     }
     c.line = n ? next_line_++ : -1;
     c.wire = n ? numbered(c.line, c.text) : c.text;
     if (!write_(c.wire + "\n")) {
-      fault("Fallo TX UART", now);
-      return;
+      fault(emergency_ ? "Fallo TX UART. Parada sin confirmar. Usar paro fisico"
+                       : "Fallo TX UART", now);
+      return false;
     }
     wire_.push_back(c);
     last_control_ = now;
@@ -690,6 +693,7 @@ private:
       pause_stage_ = PauseStage::Requested;
     event("written", c, c.wire);
     remember({"tx", 0, 0, c.wire, c.line, c.session, console_normal(c)});
+    return true;
   }
   void pump(uint64_t now) {
     if (!ready() || !wire_.empty() || waiting_.empty())

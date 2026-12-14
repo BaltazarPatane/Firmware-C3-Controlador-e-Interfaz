@@ -1,30 +1,62 @@
-# Validación de la sincronización 4.1.3
+# Validación de la versión 4.1.5
 
-Fecha: 12 de noviembre de 2026. Firmware C3 4.1.3 con corrección IPv4/IPv6; cámara Debian `debian-direct-v1.0.1`.
-
-## Comprobaciones locales ejecutadas
+Comprobaciones del 14 de diciembre de 2026 sobre el firmware C3, la interfaz y el paquete de carga. El código de Debian conserva sus once archivos originales.
 
 | Comprobación | Resultado |
 | --- | --- |
-| Integridad del paquete recuperado y sus 166 archivos | SHA-256 verificados |
-| Python: servidor Debian, instalación y política de dirección WebSocket | 32 pruebas: 31 aprobadas, una omitida por permisos del entorno para AF_UNIX/SOCK_DGRAM |
-| C++ portable e integración de paquetes Debian → C3 | 69 escenarios aprobados |
-| Aplicación: `npm test` | 48 pruebas aprobadas |
-| Aplicación: `npm run build` | Exportación estática Next.js 16.3.0 completada |
-| Aplicación: `npm run typecheck` | Sin errores |
+| Pruebas Python portables | 33 aprobadas |
+| Escenarios C++ de núcleo, red y sesiones | 74 aprobados |
+| Anuncio de Debian hacia el registro C3 | 1 aprobado |
+| Aplicación web | 56 pruebas aprobadas |
+| Compilación web y TypeScript | Sin errores |
+| Firmware ESP32-C3 con ESP-IDF 6.1 | Compilado, versión de imagen 4.1.5 y hashes válidos |
+| Cargador con esptool 5.7.0 y memoria simulada | 10 pruebas aprobadas |
+| Servidor IDF HTTP/WebSocket en emulación | 22 comprobaciones aprobadas |
+| Navegadores Chromium y WebKit | Video, rotación, ampliación, recuperación y cinco navegadores simultáneos |
 
-La prueba de IPv4 mapeado falló frente a `peer_address()` original y pasó tras aplicar el corrector existente. Compila y ejecuta el cuerpo real de esa función con entradas controladas del socket: IPv4 local, IPv4 mapeado, red ajena, dirección propia, IPv6 nativo, direcciones truncadas y errores del descriptor/getpeername.
+El firmware ocupa 906.048 bytes y deja un 55 % libre en la partición de programa. Los recursos de la interfaz ocupan 832.611 bytes antes de generar la partición SPIFFS de 2 MB.
 
-La prueba de configuración desde una copia nueva falló antes de la adaptación y pasó después: conserva los parámetros públicos de compilación y escribe la contraseña solamente en la configuración local.
+Los casos corregidos incluyen apertura de WebSocket que queda pendiente, cierre sin notificación del navegador, respuestas de ping sin estado actualizado, saturación de HTTP, vencimiento de sesiones, error inmediato del controlador Wi-Fi y fallo de UART al enviar `M112`. Las pruebas comprueban que la reconexión no repita movimientos y que el estado de emergencia permanezca bloqueado ante un fallo de envío.
 
-## Web incluida
+La interfaz se probó también con los recursos comprimidos que sirve la C3 y una impresora simulada. Se verificaron los pasos 1/10/100/1000 mm, el valor inicial de 10 mm, los modos de consola, los avisos de drivers y una única solicitud de emergencia tras una pulsación continua.
 
-Se mantienen los recursos compilados entregados con la versión 4.1.3. Una compilación nueva de sus fuentes produjo los mismos ocho archivos JavaScript de chunks; el manifiesto utiliza un identificador de build generado de nuevo. No se sustituyeron los recursos entregados por una reconstrucción innecesaria.
+En QEMU se ejecutó el binario distribuido con las funciones de arranque de radio simuladas. La UART1 envió `M115`, recibió identificación de Marlin, habilitó `M154 S1`, consultó `M114` y volvió a sincronizarse tras un reinicio simulado de la Mega. Las pruebas HTTP de emulación usaron una variante temporal con un cliente en la interfaz de bucle local, excluida de los binarios distribuidos. El emulador no comprueba la radio Wi-Fi física.
 
-Los recursos incluidos contienen el estado «Sin conexión», «Reconectar cámara» y la nota actualizada de impresión desde SD. No contienen los controles retirados «Modo compatible», «Probar MJPEG» ni el rótulo «Video Debian».
+## Repetir las pruebas
 
-## Compilación ESP-IDF y límites
+Desde la raíz del repositorio, con Python y compiladores C/C++ disponibles.
 
-Este entorno local no tiene instalada la cadena ESP-IDF. El workflow `.github/workflows/validar.yml` incluye una compilación para ESP32-C3 con la imagen oficial `espressif/idf:v6.1`; el resultado de cada ejecución se consulta en GitHub Actions. Esa compilación usa la plantilla sin credenciales y no graba dispositivos.
+```bash
+python3 verificar.py
+```
 
-Las pruebas portables no sustituyen una prueba de carga en la C3 ni una prueba física con Marlin, celulares y webcam. No se accionó la impresora, no se regrabó hardware y no se verificó el alcance Wi-Fi. El arranque real, la recepción de UART, el video y la corrección WebSocket deben comprobarse en el equipo después de compilar y grabar la configuración local.
+Para el cargador, instalá sus dependencias en el entorno de pruebas. Se ejecuta el escritor real de esptool contra memoria simulada y se compila el lector de configuración que usa el firmware. Una comprobación adicional verifica que los nueve archivos del ZIP coincidan byte a byte con su carpeta publicada.
+
+```bash
+python -m pip install -r distribucion/C3_4_1_5/requirements.txt
+python distribucion/C3_4_1_5/cargar.py --comprobar
+python -m unittest discover -s tests/cargador -v
+```
+
+Desde `c3/aplicacion/`.
+
+```bash
+npm ci --no-audit --no-fund
+npm test
+npm run build
+npm run typecheck
+```
+
+Para las pruebas móviles opcionales, en una PC de pruebas con Playwright y sus dependencias del sistema.
+
+```bash
+python -m pip install aiohttp playwright
+python -m playwright install chromium webkit
+python tests/browser_mobile.py
+```
+
+La prueba de video con el servidor Debian original se encuentra en `tests/browser.test.mjs`. Requiere Node.js, Playwright, FFmpeg y la exportación web en `c3/aplicacion/out/`. No se instala en la PC de cámara.
+
+## Límite de la validación
+
+No se grabó ni se accionó hardware físico. Queda pendiente probar esta versión con la ESP32-C3, el router Huawei, la Mega y los celulares reales. El resultado del software no confirma una detención física ni el alcance de la red.

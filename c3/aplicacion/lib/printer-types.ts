@@ -23,7 +23,7 @@ export type MachineState =
 
 export type Axis = 'x' | 'y' | 'z'
 
-export type Step = 0.1 | 1 | 10 | 100
+export type Step = 1 | 10 | 100 | 1000
 
 /**
  * Position in millimetres. `null` on any axis means "no real value received
@@ -216,7 +216,7 @@ export interface ConsoleEntry {
  * subscribe() contract simple.
  */
 export type PrinterMessage =
-  | { kind: 'bridge'; clients: number; phones: number; phoneLimit: number; cameraAssociated: boolean; cameraUrl: string; detail: string; emergency: boolean; pausePhase: PauseState; sdPrinting: boolean; sdPaused: boolean; sdDone: number; sdTotal: number }
+  | { kind: 'bridge'; version?: string; clients: number; phones: number; phoneLimit: number; cameraAssociated: boolean; cameraUrl: string; detail: string; emergency: boolean; pausePhase: PauseState; sdPrinting: boolean; sdPaused: boolean; sdDone: number; sdTotal: number }
   | { kind: 'remoteJob'; job: GCodeJob | null }
   | { kind: 'remoteJobAction'; action: 'pause' | 'resume' | 'cancel' }
   | { kind: 'pauseReport'; paused: boolean }
@@ -269,7 +269,7 @@ export interface PrinterState {
   selectedStep: Step
 }
 
-export const STEPS: Step[] = [0.1, 1, 10, 100]
+export const STEPS: Step[] = [1, 10, 100, 1000]
 
 export const MACHINE_STATE_LABELS: Record<MachineState, string> = {
   idle: 'En espera',

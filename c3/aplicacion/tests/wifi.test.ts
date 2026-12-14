@@ -278,3 +278,106 @@ test('console modes retain the full WiFi trace and keep explicit queries, startu
     await transport.disconnect()
   }
 })
+
+test('a stalled handshake is replaced even without a close notification', async t => {
+  t.mock.timers.enable({ apis: ['Date','setTimeout','setInterval'], now: 20000 })
+  const { transport, socket } = await rig()
+  try {
+    socket.close()
+    await transport.requestAndConnect()
+    const stalled = Socket.instances.at(-1)!
+    stalled.close = () => { stalled.readyState = 2 }
+    t.mock.timers.tick(9000)
+    t.mock.timers.tick(3500)
+    const next = Socket.instances.at(-1)!
+    assert.notEqual(next, stalled)
+    stalled.open()
+    assert.equal(stalled.sent.length, 0)
+    next.open()
+    assert.deepEqual(next.sent, [{ type: 'hello', protocol: 3 }])
+  } finally { await transport.disconnect() }
+})
+
+test('error and late close events cannot break the new connection or duplicate retries', async t => {
+  t.mock.timers.enable({ apis: ['Date','setTimeout','setInterval'], now: 20000 })
+  const { transport, socket, messages } = await rig()
+  try {
+    socket.close = () => { socket.readyState = 2 }
+    socket.onerror?.()
+    assert.equal(messages.filter(m => m.kind === 'connection').at(-1).state, 'disconnected')
+    t.mock.timers.tick(3100)
+    const next = Socket.instances.at(-1)!
+    assert.notEqual(next, socket)
+    next.open()
+    next.rx({ type: 'status', protocol: 3, ready: true })
+    socket.onclose?.()
+    socket.rx({ type: 'status', protocol: 3, ready: false })
+    t.mock.timers.tick(3500)
+    assert.equal(Socket.instances.length, 2)
+    assert.equal(messages.filter(m => m.kind === 'connection').at(-1).state, 'connected')
+  } finally { await transport.disconnect() }
+})
+
+test('pongs never substitute for a fresh bridge status and a lost command is not replayed', async t => {
+  t.mock.timers.enable({ apis: ['Date','setTimeout','setInterval'], now: 20000 })
+  const { transport, socket } = await rig()
+  try {
+    const sent = transport.sendCommand('M119')
+    socket.rx({ type: 'accepted', id: socket.sent.at(-1)!.id })
+    await sent
+    for (let i=0;i<8;i++) { socket.rx({ type:'pong' }); t.mock.timers.tick(2000) }
+    t.mock.timers.tick(3500)
+    const next = Socket.instances.at(-1)!
+    assert.notEqual(next, socket)
+    next.open(); next.rx({ type:'status', protocol:3, ready:true })
+    assert.equal(next.sent.filter(m => m.type === 'command').length, 0)
+    assert.equal(transport.isIdle(), true)
+  } finally { await transport.disconnect() }
+})
+
+test('a command receipt timeout releases pending promises even if close hangs', async t => {
+  t.mock.timers.enable({ apis: ['Date','setTimeout','setInterval'], now: 20000 })
+  const { transport, socket } = await rig()
+  try {
+    socket.close = () => { socket.readyState = 2 }
+    const result = assert.rejects(transport.sendTracked('M114'), /WiFi perdida/)
+    t.mock.timers.tick(7100)
+    assert.equal(transport.isIdle(), true)
+    await result
+  } finally { await transport.disconnect() }
+})
+
+test('lost connection never restores stale coordinates and driver faults remain visible', async () => {
+  const { transport, socket, messages } = await rig()
+  try {
+    socket.rx({type:'status',protocol:3,ready:false,stage:'fault',position:'X:50 Y:34 Z:7',reason:'Error driver X1'})
+    assert.equal(messages.filter(m=>m.kind==='position').length,0)
+    for (const key of ['X1','X2','Z1','Z2']) {
+      socket.rx({type:'rx',text:'Error driver '+key,consoleNormal:false})
+      assert.equal(messages.filter(m=>m.kind==='console').at(-1).entry.visibleInNormal,true)
+    }
+  } finally { await transport.disconnect() }
+})
+
+test('foreground reconnects a stale mobile session once, never after explicit disconnect', async t => {
+  t.mock.timers.enable({ apis: ['Date','setTimeout','setInterval'], now: 20000 })
+  const { transport, socket } = await rig()
+  try {
+    t.mock.timers.setTime(50000)
+    transport.foreground()
+    transport.foreground()
+    const next = Socket.instances.at(-1)!
+    assert.notEqual(next, socket)
+    assert.equal(Socket.instances.length,2)
+    next.open()
+    assert.deepEqual(next.sent,[{type:'hello',protocol:3}])
+    await transport.disconnect()
+    transport.foreground(); t.mock.timers.tick(30000)
+    assert.equal(Socket.instances.length,2)
+  } finally { await transport.disconnect() }
+})
+
+test('manual steps match the desktop controller',async()=>{
+  const { STEPS } = await import('../lib/printer-types')
+  assert.deepEqual(STEPS,[1,10,100,1000])
+})

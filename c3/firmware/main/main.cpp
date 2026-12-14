@@ -1,4 +1,8 @@
 #include "bridge_core.hpp"
+#include "session_timing.hpp"
+#include "wifi_record.hpp"
+#include "esp_partition.h"
+#include "esp_system.h"
 #include "bridge_json.hpp"
 #include "bridge_outbox.hpp"
 #include "bridge_protocol.hpp"
@@ -26,7 +30,6 @@
 #include "socket_io.hpp"
 #include <array>
 #include <atomic>
-#include <cassert>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -41,13 +44,22 @@ static QueueHandle_t requests, uart_events, file_requests;
 static bridge::Outbox outbox;
 static bridge::RouterPolicy network;
 static bridge::CameraRegistry camera_registry;
-static std::atomic<bool> wifi_ready{false};
+static std::atomic<bool> wifi_ready{false}, connect_retry{false};
+static std::atomic<uint32_t> connect_errors{0};
 static std::atomic<uint32_t> wifi_epoch{0}, wifi_disconnects{0};
+static std::atomic<uint32_t> wifi_reason{0}, expired_ws{0}, failed_ws{0},
+    expired_http{0}, work_retries{0};
+static std::atomic<const char *> marlin_stage{"boot"};
+static constexpr size_t HTTP_SLOTS = bridge::MAX_CLIENTS + 5;
+static bridge::PendingHttp<HTTP_SLOTS> pending_http;
+static bridge::WifiRecord cfg = {"", CONFIG_BRIDGE_ROUTER_SSID,
+    CONFIG_BRIDGE_ROUTER_PASSWORD, CONFIG_BRIDGE_STATIC_IP, CONFIG_BRIDGE_NETMASK,
+    CONFIG_BRIDGE_GATEWAY, CONFIG_BRIDGE_PAIR_GROUP, {}};
 static uint32_t local_address = 0, local_mask = 0;
 struct Client {
   std::atomic<uint32_t> id{0};
   std::atomic<int> fd{-1};
-  std::atomic<int64_t> last{0};
+  std::atomic<uint64_t> last{0};
   std::atomic<uint32_t> failed{0};
   std::atomic<uint32_t> dropped_console{0};
 };
@@ -74,9 +86,10 @@ struct Session {
 };
 
 static void publish(const bridge::Event &e) {
+  if (e.type == "status") marlin_stage.store(core->stage());
   for (auto &client : clients) {
     const uint32_t session = client.id.load();
-    if (!session || (e.session && e.session != session))
+    if (!session || client.failed.load() == session || (e.session && e.session != session))
       continue;
     cJSON *o = bridge::makeMessage(*core, e, session, boot_id, network.state());
     if (!o) {
@@ -91,8 +104,6 @@ static void publish(const bridge::Event &e) {
       cJSON_AddStringToObject(o, "cameraUrl", base.empty() ? "" : (base + "/capture").c_str());
       cJSON_DeleteItemFromObject(o, "cameraAssociated");
       cJSON_AddBoolToObject(o, "cameraAssociated", camera.available);
-      cJSON_DeleteItemFromObject(o, "version");
-      cJSON_AddStringToObject(o, "version", "4.1.3-direct");
     }
     char *json = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
@@ -115,32 +126,81 @@ static void publish(const bridge::Event &e) {
     }
   }
 }
-static void send_work(void *arg) {
-  std::unique_ptr<Outbound> item(static_cast<Outbound *>(arg));
-  Client *c = item ? find_client(item->session) : nullptr;
-  if (!c)
+static esp_err_t http_open(httpd_handle_t, int fd) {
+  return pending_http.opened(fd, now_ms()) ? ESP_OK : ESP_FAIL;
+}
+static void http_close(httpd_handle_t, int fd) {
+  pending_http.taken(fd);
+  close(fd);
+}
+static void send_one(Outbound &item) {
+  Client *c = find_client(item.session);
+  if (!c || c->failed.load() == item.session || !network.validSession(item.session))
     return;
   const int fd = c->fd.load();
   if (fd < 0 || httpd_ws_get_fd_info(server, fd) != HTTPD_WS_CLIENT_WEBSOCKET)
     return;
   httpd_ws_frame_t frame = {};
   frame.type = HTTPD_WS_TYPE_TEXT;
-  frame.payload = reinterpret_cast<uint8_t *>(item->json.data());
-  frame.len = item->json.size();
-  if (httpd_ws_send_frame_async(server, fd, &frame) != ESP_OK)
-    c->failed.store(item->session);
+  frame.payload = reinterpret_cast<uint8_t *>(item.json.data());
+  frame.len = item.json.size();
+  if (httpd_ws_send_frame_async(server, fd, &frame) != ESP_OK) {
+    failed_ws.fetch_add(1);
+    c->failed.store(item.session);
+    shutdown(fd, SHUT_RDWR);
+  }
+}
+// Keep all messages in the bounded, prioritized outbox until HTTPD actually
+// runs the callback. A full IDF control mailbox is not a failed phone.
+static std::atomic<bool> work_scheduled{false};
+static void drain_work(void *) {
+  pending_http.expire(now_ms(), [](int fd) {
+    expired_http.fetch_add(1);
+    shutdown(fd, SHUT_RDWR);
+  });
+  for (int n = 0; n < 4; ++n) {
+    auto item = outbox.pop();
+    if (!item) break;
+    send_one(*item);
+  }
+  work_scheduled.store(false);
+}
+// A rejected connect call may produce no later STA_DISCONNECTED event.
+// Only retry that case. Accepted attempts follow the normal IDF event flow.
+static void connect_router() {
+  if (wifi_ready.load()) return;
+  const esp_err_t err = esp_wifi_connect();
+  if (err != ESP_OK) {
+    connect_errors.fetch_add(1);
+    connect_retry.store(true);
+    ESP_LOGW(TAG, "Reintento WiFi pendiente (%s)", esp_err_to_name(err));
+  }
+}
+static void retry_router(uint64_t now, uint64_t &next_try) {
+  if (!connect_retry.load() || wifi_ready.load()) {
+    next_try = 0;
+    return;
+  }
+  if (!next_try) next_try = now + 3000;
+  if (now < next_try) return;
+  next_try = 0;
+  if (connect_retry.exchange(false)) connect_router();
 }
 static void network_task(void *) {
+  uint64_t last_sweep = 0, next_try = 0;
   for (;;) {
-    if (auto message = outbox.pop()) {
-      auto *item = new Outbound(std::move(*message));
-      if (!server || httpd_queue_work(server, send_work, item) != ESP_OK) {
-        if (auto *c = find_client(item->session))
-          c->failed.store(item->session);
-        delete item;
+    const auto now = now_ms();
+    retry_router(now, next_try);
+    if (!work_scheduled.load() && (now - last_sweep >= 1000 || outbox.hasPending())) {
+      work_scheduled.store(true);
+      if (httpd_queue_work(server, drain_work, nullptr) == ESP_OK) {
+        last_sweep = now;
+      } else {
+        work_retries.fetch_add(1);
+        work_scheduled.store(false);
       }
-    } else
-      vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    vTaskDelay(pdMS_TO_TICKS(2));
   }
 }
 static void close_work(void *arg) {
@@ -174,9 +234,12 @@ static void serial_task(void *) {
       if (closing[i] && closing[i] != id)
         closing[i] = 0;
       if (id && (client.failed.load() == id || !network.validSession(id) ||
-                 now - client.last.load() > 15000)) {
-        if (closing[i] != id &&
-            httpd_queue_work(
+                 bridge::sessionExpired(now, client.last.load()))) {
+        if (closing[i] == id) continue;
+        if (client.failed.load() != id && network.validSession(id))
+          expired_ws.fetch_add(1);
+        client.failed.store(id);
+        if (httpd_queue_work(
                 server, close_work,
                 reinterpret_cast<void *>(static_cast<uintptr_t>(id))) == ESP_OK)
           closing[i] = id;
@@ -226,10 +289,13 @@ static void serial_task(void *) {
         continue;
       if (r.op == Op::Attach) {
         if (!engine.attached(r.session)) {
+          const size_t slot = static_cast<size_t>(c - clients.data());
+          // An HTTP slot may have changed owners since this iteration began.
+          if (attached[slot] && attached[slot] != r.session)
+            engine.detach(attached[slot]);
+          if (c->id.load() != r.session) continue;
           engine.attach(r.session);
-          for (size_t j = 0; j < clients.size(); ++j)
-            if (clients[j].id.load() == r.session)
-              attached[j] = r.session;
+          attached[slot] = r.session;
         } else
           engine.status();
       } else if (!engine.attached(r.session))
@@ -321,6 +387,7 @@ static bool peer_address(httpd_req_t *req, uint32_t &address) {
   return allowed;
 }
 static esp_err_t websocket_pre_handshake(httpd_req_t *req) {
+  pending_http.taken(httpd_req_to_sockfd(req));
   char host[128] = {}, origin[160] = {};
   httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host));
   if (httpd_req_get_hdr_value_len(req, "Origin") &&
@@ -395,7 +462,10 @@ static esp_err_t websocket_handler(httpd_req_t *req) {
                       "WS payload");
   if (auto *c = find_client(ctx->id))
     c->last.store(now_ms());
-  cJSON *o = cJSON_ParseWithLength(payload, frame.len);
+  // Do not let a truncated command or trailing bytes silently change intent.
+  if (std::memchr(payload, 0, frame.len) || std::strstr(payload, "\\u0000"))
+    return ESP_FAIL;
+  cJSON *o = cJSON_ParseWithLengthOpts(payload, frame.len + 1, nullptr, true);
   if (!o)
     return ESP_FAIL;
   Request r = {};
@@ -447,7 +517,7 @@ static esp_err_t serve_file(httpd_req_t *req) {
   httpd_resp_set_hdr(req, "Connection", "close");
   std::string name(req->uri);
   name = name.substr(0, name.find('?'));
-  if (name.size() > 118 || name.find("..") != std::string::npos ||
+  if (name.empty() || name.size() > 118 || name.find("..") != std::string::npos ||
       name.find('%') != std::string::npos ||
       name.find('\\') != std::string::npos)
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Ruta invalida");
@@ -481,6 +551,7 @@ static esp_err_t serve_file(httpd_req_t *req) {
     if (result != ESP_OK)
       break;
   }
+  if (std::ferror(file)) result = ESP_FAIL;
   std::fclose(file);
   if (result == ESP_OK)
     result = httpd_resp_send_chunk(req, nullptr, 0);
@@ -493,12 +564,17 @@ static void file_task(void *) {
     if (xQueueReceive(file_requests, &request, portMAX_DELAY) != pdTRUE)
       continue;
     const esp_err_t result = serve_file(request);
+    // The worker still owns the fd here. After complete(), its number
+    // may immediately belong to an unrelated connection.
+    const int fd = httpd_req_to_sockfd(request);
+    if (fd >= 0) shutdown(fd, SHUT_RDWR);
     httpd_req_async_handler_complete(request);
     if (result != ESP_OK)
       ESP_LOGD(TAG, "File transfer finished with error: %d", result);
   }
 }
 static esp_err_t static_handler(httpd_req_t *req) {
+  pending_http.taken(httpd_req_to_sockfd(req));
   httpd_req_t *copy = nullptr;
   ESP_RETURN_ON_ERROR(httpd_req_async_handler_begin(req, &copy), TAG,
                       "Async file request");
@@ -506,12 +582,14 @@ static esp_err_t static_handler(httpd_req_t *req) {
     httpd_resp_set_status(copy, "503 Service Unavailable");
     httpd_resp_set_hdr(copy, "Retry-After", "1");
     httpd_resp_sendstr(copy, "Archivos ocupados; recargar en un momento");
+    shutdown(httpd_req_to_sockfd(copy), SHUT_RDWR);
     httpd_req_async_handler_complete(copy);
   }
   return ESP_OK;
 }
 
 static esp_err_t camera_info_handler(httpd_req_t *req) {
+  pending_http.taken(httpd_req_to_sockfd(req));
   const auto peer = camera_registry.snapshot(now_ms());
   const auto base = peer.baseUrl();
   cJSON *o = cJSON_CreateObject();
@@ -520,12 +598,25 @@ static esp_err_t camera_info_handler(httpd_req_t *req) {
   cJSON_AddStringToObject(o, "baseUrl", base.c_str());
   cJSON_AddStringToObject(o, "streamUrl", base.empty() ? "" : (base + "/stream").c_str());
   cJSON_AddStringToObject(o, "captureUrl", base.empty() ? "" : (base + "/capture").c_str());
-  cJSON_AddStringToObject(o, "group", CONFIG_BRIDGE_PAIR_GROUP);
-  cJSON_AddStringToObject(o, "build", "c3-direct-v4.1.3");
+  cJSON_AddStringToObject(o, "group", cfg.group);
+  cJSON_AddStringToObject(o, "build", "c3-direct-v4.1.5");
+  cJSON_AddNumberToObject(o, "bootId", boot_id);
+  cJSON_AddNumberToObject(o, "uptimeMs", now_ms());
+  cJSON_AddNumberToObject(o, "wifiConnectErrors", connect_errors.load());
+  cJSON_AddNumberToObject(o, "lastWifiReason", wifi_reason.load());
+  cJSON_AddNumberToObject(o, "wsTimeouts", expired_ws.load());
+  cJSON_AddNumberToObject(o, "wsSendErrors", failed_ws.load());
+  cJSON_AddNumberToObject(o, "httpIdleClosed", expired_http.load());
+  cJSON_AddNumberToObject(o, "httpQueueRetries", work_retries.load());
+  cJSON_AddNumberToObject(o, "freeHeap", esp_get_free_heap_size());
+  cJSON_AddStringToObject(o, "marlinStage", marlin_stage.load());
+  wifi_ap_record_t ap{};
+  if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+    cJSON_AddNumberToObject(o, "rssiDbm", ap.rssi);
   cJSON_AddStringToObject(o, "cameraSource", "debian");
   cJSON_AddBoolToObject(o, "wifiConnected", wifi_ready.load());
   cJSON_AddNumberToObject(o, "wifiDisconnects", wifi_disconnects.load());
-  cJSON_AddStringToObject(o, "c3Ip", CONFIG_BRIDGE_STATIC_IP);
+  cJSON_AddStringToObject(o, "c3Ip", cfg.address);
   cJSON_AddNumberToObject(o, "phones", network.state().phones);
   cJSON_AddNumberToObject(o, "phoneLimit", bridge::PHONE_LIMIT);
   if (peer.available && peer.frame_age_ms != ARS_CAMERA_NO_FRAME)
@@ -540,6 +631,7 @@ static esp_err_t camera_info_handler(httpd_req_t *req) {
   httpd_resp_set_hdr(req, "Connection", "close");
   const esp_err_t result = httpd_resp_sendstr(req, json);
   cJSON_free(json);
+  shutdown(httpd_req_to_sockfd(req), SHUT_RDWR);
   return result;
 }
 
@@ -582,7 +674,7 @@ static void camera_registry_task(void *) {
       continue;
     message[got] = '\0';
     const auto previous = camera_registry.snapshot(now_ms());
-    if (camera_registry.update(message, CONFIG_BRIDGE_PAIR_GROUP,
+    if (camera_registry.update(message, cfg.group,
                                 ntohl(source.sin_addr.s_addr),
                                 local_address, local_mask, now_ms())) {
       const auto current = camera_registry.snapshot(now_ms());
@@ -595,7 +687,7 @@ static void camera_registry_task(void *) {
 
 static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data) {
   if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-    esp_wifi_connect();
+    connect_router();
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
     wifi_ready.store(false);
     wifi_epoch.fetch_add(1);
@@ -603,18 +695,32 @@ static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data) {
     network.setOnline(false);
     camera_registry.clear();
     const auto *event = static_cast<wifi_event_sta_disconnected_t *>(data);
+    wifi_reason.store(event->reason);
     ESP_LOGW(TAG, "WiFi perdido (razon %u). Reintentando sin detener UART.", event->reason);
-    esp_err_t err = esp_wifi_connect();
-    if (err != ESP_OK) ESP_LOGW(TAG, "Reintento WiFi: %s", esp_err_to_name(err));
+    connect_retry.store(false);
+    connect_router();
   } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
     wifi_epoch.fetch_add(1);
     wifi_ready.store(true);
+    connect_retry.store(false);
     network.setOnline(true);
-    ESP_LOGI(TAG, "Router conectado. Abrir http://%s/", CONFIG_BRIDGE_STATIC_IP);
+    ESP_LOGI(TAG, "Router conectado. Abrir http://%s/", cfg.address);
   }
 }
 
 static void start_router_wifi() {
+  if (!cfg.password[0]) {
+    const auto *part = esp_partition_find_first(
+        static_cast<esp_partition_type_t>(0x40),
+        static_cast<esp_partition_subtype_t>(0x00), "wifi_cfg");
+    bridge::WifiRecord record{};
+    if (!part || esp_partition_read(part, 0, &record, sizeof(record)) != ESP_OK ||
+        !record.valid()) {
+      ESP_LOGE(TAG, "Falta la configuracion de red de la C3. Usar cargar.py.");
+      return;
+    }
+    cfg = record;
+  }
   esp_netif_t *sta = esp_netif_create_default_wifi_sta();
   ESP_ERROR_CHECK(sta ? ESP_OK : ESP_ERR_NO_MEM);
   const esp_err_t stop = esp_netif_dhcpc_stop(sta);
@@ -622,11 +728,11 @@ static void start_router_wifi() {
     ESP_ERROR_CHECK(stop);
   esp_netif_ip_info_t info = {};
   ip4_addr_t parsed = {};
-  if (!ip4addr_aton(CONFIG_BRIDGE_STATIC_IP, &parsed)) abort();
+  if (!ip4addr_aton(cfg.address, &parsed)) abort();
   info.ip.addr = parsed.addr; local_address = ntohl(parsed.addr);
-  if (!ip4addr_aton(CONFIG_BRIDGE_NETMASK, &parsed)) abort();
+  if (!ip4addr_aton(cfg.mask, &parsed)) abort();
   info.netmask.addr = parsed.addr; local_mask = ntohl(parsed.addr);
-  if (!ip4addr_aton(CONFIG_BRIDGE_GATEWAY, &parsed)) abort();
+  if (!ip4addr_aton(cfg.gateway, &parsed)) abort();
   info.gw.addr = parsed.addr;
   ESP_ERROR_CHECK(esp_netif_set_ip_info(sta, &info));
   ESP_ERROR_CHECK(esp_netif_set_hostname(sta, "impresora-ars"));
@@ -637,15 +743,15 @@ static void start_router_wifi() {
   ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
   ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
   wifi_config_t config = {};
-  const size_t ssid_length = std::strlen(CONFIG_BRIDGE_ROUTER_SSID);
-  const size_t pass_length = std::strlen(CONFIG_BRIDGE_ROUTER_PASSWORD);
+  const size_t ssid_length = std::strlen(cfg.ssid);
+  const size_t pass_length = std::strlen(cfg.password);
   if (!ssid_length || ssid_length > sizeof(config.sta.ssid) ||
       pass_length < 8 || pass_length > sizeof(config.sta.password)) {
-    ESP_LOGE(TAG, "Configurar la clave del Technicolor con configurar_red.py antes de compilar");
+    ESP_LOGE(TAG, "Credenciales invalidas. Revisar la red de la C3");
     return;
   }
-  std::memcpy(config.sta.ssid, CONFIG_BRIDGE_ROUTER_SSID, ssid_length);
-  std::memcpy(config.sta.password, CONFIG_BRIDGE_ROUTER_PASSWORD, pass_length);
+  std::memcpy(config.sta.ssid, cfg.ssid, ssid_length);
+  std::memcpy(config.sta.password, cfg.password, pass_length);
   config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
   config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &config));
@@ -664,7 +770,7 @@ extern "C" void app_main() {
   requests = xQueueCreate(24, sizeof(Request));
   file_requests = xQueueCreate(16, sizeof(httpd_req_t *));
   boot_id = esp_random();
-  assert(requests && file_requests);
+  ESP_ERROR_CHECK(requests && file_requests ? ESP_OK : ESP_ERR_NO_MEM);
   uart_config_t uart = {};
   uart.baud_rate = CONFIG_MARLIN_BAUD;
   uart.data_bits = UART_DATA_8_BITS;
@@ -689,11 +795,14 @@ extern "C" void app_main() {
   ESP_ERROR_CHECK(esp_vfs_spiffs_register(&fs));
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.stack_size = 8192;
-  // Keep three HTTP slots beside all control pages. ESP-IDF also reserves
+  // Keep five HTTP slots beside all control pages. ESP-IDF also reserves
   // three internal sockets, and the camera discovery uses one UDP socket.
-  static_assert(CONFIG_LWIP_MAX_SOCKETS >= bridge::MAX_CLIENTS + 7,
+  static_assert(CONFIG_LWIP_MAX_SOCKETS >= HTTP_SLOTS + 4,
                 "Insufficient sockets for control, HTTP and camera discovery");
-  config.max_open_sockets = bridge::MAX_CLIENTS + 3;
+  config.max_open_sockets = HTTP_SLOTS;
+  config.open_fn = http_open;
+  config.close_fn = http_close;
+  config.backlog_conn = 6;
   config.lru_purge_enable = false;
   config.uri_match_fn = httpd_uri_match_wildcard;
   config.send_wait_timeout = 2;
@@ -720,16 +829,16 @@ extern "C" void app_main() {
   files.method = HTTP_GET;
   files.handler = static_handler;
   ESP_ERROR_CHECK(httpd_register_uri_handler(server, &files));
-  assert(xTaskCreate(file_task, "web_files_1", 6144, nullptr, 3, nullptr) ==
-         pdPASS);
-  assert(xTaskCreate(file_task, "web_files_2", 6144, nullptr, 3, nullptr) ==
-         pdPASS);
-  assert(xTaskCreate(serial_task, "marlin_uart", 8192, nullptr, 8, nullptr) ==
-         pdPASS);
-  assert(xTaskCreate(network_task, "marlin_events", 4096, nullptr, 4,
-                     nullptr) == pdPASS);
-  assert(xTaskCreate(camera_registry_task, "camera_registry", 4096, nullptr, 3, nullptr) == pdPASS);
-  ESP_LOGI(TAG, "Red externa %s; interfaz http://%s/", CONFIG_BRIDGE_ROUTER_SSID, CONFIG_BRIDGE_STATIC_IP);
+  ESP_ERROR_CHECK(xTaskCreate(file_task, "web_files_1", 6144, nullptr, 3, nullptr) ==
+         pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+  ESP_ERROR_CHECK(xTaskCreate(file_task, "web_files_2", 6144, nullptr, 3, nullptr) ==
+         pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+  ESP_ERROR_CHECK(xTaskCreate(serial_task, "marlin_uart", 8192, nullptr, 8, nullptr) ==
+         pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+  ESP_ERROR_CHECK(xTaskCreate(network_task, "marlin_events", 4096, nullptr, 4,
+                     nullptr) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+  ESP_ERROR_CHECK(xTaskCreate(camera_registry_task, "camera_registry", 4096, nullptr, 3, nullptr) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+  ESP_LOGI(TAG, "C3 4.1.5. Interfaz http://%s/", cfg.address);
   ESP_LOGI(TAG, "UART1 RX=%d TX=%d %d baud", CONFIG_MARLIN_RX_GPIO,
            CONFIG_MARLIN_TX_GPIO, CONFIG_MARLIN_BAUD);
 }

@@ -1,5 +1,6 @@
 #include "../main/bridge_outbox.hpp"
 #include "../main/socket_io.hpp"
+#include "../main/session_timing.hpp"
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -15,6 +16,36 @@ int main() {
     ++scenarios;
     std::cout << "OK " << name << '\n';
   };
+  test("a newer heartbeat cannot underflow the age of a session", [] {
+    assert(!bridge::sessionExpired(1000, 1001));
+    assert(!bridge::sessionExpired(19000, 1000));
+    assert(bridge::sessionExpired(19001, 1000));
+  });
+  test("idle HTTP cleanup excludes WS, async files and reused descriptors", [] {
+    bridge::PendingHttp<3> sockets;
+    assert(sockets.opened(5, 100) && sockets.opened(6, 100) && sockets.opened(7, 100));
+    assert(!sockets.opened(8,100));
+    sockets.taken(5); sockets.taken(6);
+    assert(sockets.opened(5, 4800));
+    std::vector<int> expired;
+    sockets.expire(5100,[&](int fd){ expired.push_back(fd); });
+    assert((expired == std::vector<int>{7}));
+    sockets.taken(5);
+    sockets.expire(50000,[&](int fd){ expired.push_back(fd); });
+    assert(expired.size() == 1);
+  });
+  test("a busy HTTP task leaves messages queued and coalesces status", [] {
+    bridge::Outbox box;
+    assert(box.addClient(1) && !box.hasPending());
+    for (int i = 0; i < 32; ++i) {
+      assert(box.push({1, "line"}, bridge::NetworkKind::Telemetry));
+      assert(box.push({1, std::to_string(i)}, bridge::NetworkKind::Status));
+    }
+    assert(box.push({1, "ack"}, bridge::NetworkKind::Control));
+    assert(box.hasPending() && box.pop()->json == "ack" && box.pop()->json == "31");
+    box.removeClient(1);
+    assert(!box.hasPending());
+  });
   test("console saturation leaves the command receipt reserve available", [] {
     bridge::Outbox box;
     assert(box.addClient(1));

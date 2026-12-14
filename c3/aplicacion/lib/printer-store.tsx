@@ -193,12 +193,26 @@ export function PrinterProvider({ children, mode = 'wifi' }: { children: React.R
     [recordConsoleEntry],
   )
 
+  // Mobile browsers can suspend timers and leave a dead WebSocket looking open.
+  useEffect(() => {
+    if (!(transport instanceof WifiPrinterTransport)) return
+    const resume = () => { if (!document.hidden) transport.foreground() }
+    document.addEventListener('visibilitychange', resume)
+    window.addEventListener('online', resume)
+    window.addEventListener('pageshow', resume)
+    return () => {
+      document.removeEventListener('visibilitychange', resume)
+      window.removeEventListener('online', resume)
+      window.removeEventListener('pageshow', resume)
+    }
+  }, [transport])
+
   // Subscribe to transport messages once. Only real messages mutate state.
   useEffect(() => {
     const unsubscribe = transport.subscribe((message) => {
       switch (message.kind) {
         case 'bridge':
-          setLinkDetail(`${message.detail} · ${message.phones}${message.phoneLimit ? `/${message.phoneLimit}` : ''} dispositivos · ${message.clients} sesiones`)
+          setLinkDetail(`C3${message.version ? ' v' + message.version : ''} · ${message.detail} · ${message.phones}${message.phoneLimit ? `/${message.phoneLimit}` : ''} dispositivos · ${message.clients} sesiones`)
           setCamera({ associated: message.cameraAssociated, url: message.cameraUrl })
           setPauseState(message.pausePhase)
           setSdPrint({ active: message.sdPrinting, paused: message.sdPaused, done: message.sdDone, total: message.sdTotal })
@@ -271,6 +285,7 @@ export function PrinterProvider({ children, mode = 'wifi' }: { children: React.R
             setMovementsAheadOfPause(0)
             setPendingMovementCount(0)
             if (mode === 'wifi') {
+              setLinkDetail('')
               setCamera(c => ({ ...c, associated: false }))
               setSdPrint({ active: false, paused: false, done: 0, total: 0 })
               setSdDetails({ filename: null, elapsedSeconds: null })
@@ -443,9 +458,10 @@ export function PrinterProvider({ children, mode = 'wifi' }: { children: React.R
     setMachineState('emergency-stop')
     appendEntry('SYS', 'PARADA DE EMERGENCIA — enviando M112')
     void transport.sendCommand('M112').catch(() => {
-      appendEntry('ERR', 'M112 no se pudo transmitir (sin conexión)')
+      appendEntry('ERR', 'Envío de M112 sin confirmar. Usá el paro físico.')
+      toast('M112 sin confirmar. Usá el paro físico.', 'danger')
     })
-    toast('Parada de emergencia activada', 'danger')
+    toast('Parada solicitada. Verificá la detención.', 'danger')
   }, [transport, appendEntry, toast, mode])
 
   // --- Controlled pause / resume -------------------------------------------

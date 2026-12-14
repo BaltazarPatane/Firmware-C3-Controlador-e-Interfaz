@@ -1,4 +1,16 @@
-# Procedencia de las fuentes
+# Procedencia de la versión 4.1.5
+
+Revisión del 14 de diciembre de 2026. La base publicada es el commit `9ffc5a86839df3b75ce33c51a1fd201f0ada2344` del 24 de noviembre, que contiene los modos de consola y la rotación de cámara.
+
+Se recuperó de las conversaciones la revisión 4.1.4 del 30 de noviembre sobre problemas de conexión móvil. La carpeta local `C3-Huawei` no estuvo disponible. Esas correcciones se implementaron y comprobaron sobre las fuentes publicadas, junto con las mejoras de la versión 4.1.5.
+
+La distribución incluye el mismo ZIP entregado, sus binarios para ESP32-C3, hashes SHA-256, el cargador sin SDK y el parche completo respecto de `9ffc5a8`. Las fuentes y la interfaz preparada coinciden con esa actualización. Los once archivos de `debian/` conservan exactamente su contenido anterior.
+
+Los binarios se compilaron con ESP-IDF 6.1, sin credenciales. La clave Wi-Fi se ingresa localmente al cargar o se recupera del archivo de configuración anterior. No se leyó ni se regrabó la placa física.
+
+El registro siguiente corresponde a la recuperación histórica de la versión 4.1.3.
+
+# Recuperación de las fuentes 4.1.3
 
 Revisión del 12 de noviembre de 2026.
 

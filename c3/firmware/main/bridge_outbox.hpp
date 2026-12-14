@@ -91,6 +91,13 @@ public:
     queue.push_back(std::move(message));
     return true;
   }
+  bool hasPending() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (!control_.empty() || !telemetry_.empty()) return true;
+    for (const auto &slot : status_)
+      if (slot.message) return true;
+    return false;
+  }
   std::optional<NetworkMessage> pop() {
     std::lock_guard<std::mutex> guard(mutex_);
     if (!control_.empty())

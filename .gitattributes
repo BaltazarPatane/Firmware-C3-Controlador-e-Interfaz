@@ -1,0 +1,5 @@
+*.bin binary
+*.gz binary
+*.zip binary
+*.cmd -text whitespace=cr-at-eol
+*.patch -text -whitespace

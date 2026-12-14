@@ -8,7 +8,7 @@
 // uses Web Serial or WebSocket straight from the page context — it never goes through the
 // service worker or the cache.
 
-const VERSION = 'c3-ui-4.1.3-five-devices'
+const VERSION = 'c3-ui-4.1.5-five-devices'
 const CACHE = `impresora-cartesiana-${VERSION}`
 
 // Minimal core precache. Hashed Next.js assets are cached at runtime on first

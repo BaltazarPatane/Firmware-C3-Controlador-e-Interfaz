@@ -11,10 +11,10 @@ config MARLIN_BAUD
     int "Baudios UART Mega"
     default 115200
 config BRIDGE_ROUTER_SSID
-    string "SSID de 2.4 GHz del Technicolor"
+    string "SSID de 2.4 GHz del router"
     default "DC9B65"
 config BRIDGE_ROUTER_PASSWORD
-    string "Clave WiFi del Technicolor"
+    string "Clave WiFi del router"
     default ""
 config BRIDGE_STATIC_IP
     string "IPv4 fija C3, fuera del DHCP"

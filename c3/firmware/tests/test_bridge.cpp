@@ -52,6 +52,26 @@ int main() {
     ++scenarios;
     std::cout << "OK " << name << '\n';
   };
+  test("a failed M112 UART write never reports delivery or releases the stop", [] {
+    bridge::Core core([](const auto &) {}, [](const auto &s) { return s != "M112\n"; });
+    core.attach(1);
+    core.accept(1, 1, "M112", 2000);
+    assert(core.emergency() && !core.ready());
+    assert(core.reason().find("Fallo TX UART") != std::string::npos);
+    assert(core.reason().find("enviado") == std::string::npos);
+    core.poll(30000);
+    assert(core.emergency() && !core.hasPending());
+  });
+  test("a fault invalidates position for both current and late clients", [] {
+    Rig r;
+    r.ready();
+    assert(!r.core.position().empty());
+    r.rx("Error:Error driver X1");
+    assert(!r.core.ready() && r.core.position().empty());
+    r.core.attach(11);
+    assert(r.count("rx", 0, 11) == 0);
+    assert(r.core.reason().find("driver X1") != std::string::npos);
+  });
   test("boot messages or bare ok cannot fabricate a Marlin handshake", [] {
     Rig r;
     r.core.poll(r.now);

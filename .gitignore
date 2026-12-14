@@ -12,3 +12,7 @@
 **/sdkconfig.defaults
 **/sdkconfig.ci
 **/main.cpp.bak_*
+
+# Datos locales del cargador y entornos de Python.
+**/.venv/
+**/respaldos/

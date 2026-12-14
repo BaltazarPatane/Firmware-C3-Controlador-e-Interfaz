@@ -90,7 +90,7 @@ export function EmergencyStop({
         <span className="relative flex flex-col items-center">
           <span>Parada de emergencia</span>
           <span className="text-[10px] font-medium normal-case tracking-normal">
-            {emergencyStopActive ? 'Reiniciar el Mega para recuperar' : progress > 0 ? `Mantener… ${(1 - progress).toFixed(1)} s` : 'Mantener presionado 1 segundo'}
+            {emergencyStopActive ? 'Verificá la detención. Usá el paro físico.' : progress > 0 ? `Mantener… ${(1 - progress).toFixed(1)} s` : 'Mantener presionado 1 segundo'}
           </span>
         </span>
       </button>
@@ -106,11 +106,11 @@ export function EmergencyStop({
           />
           <div className="min-w-0">
             <p className="text-sm font-semibold text-danger">
-              Parada de emergencia activada
+              Controles bloqueados por emergencia
             </p>
             <p className="mt-0.5 text-sm text-muted-foreground text-pretty">
-              Reiniciá físicamente el Mega. Los controles se recuperan cuando
-              Marlin vuelve a responder; no hace falta recargar la página.
+              La app no confirma la detención física. Antes de reiniciar la Mega,
+              verificá que sea seguro hacerlo.
             </p>
           </div>
         </div>

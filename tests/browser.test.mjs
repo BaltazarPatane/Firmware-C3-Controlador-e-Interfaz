@@ -18,6 +18,7 @@ try {
   const [line]=await once(lines,'line'); lines.close()
   const {url}=JSON.parse(line)
   const options={headless:true}
+  if (process.env.BROWSER_PATH) options.executablePath = process.env.BROWSER_PATH
   if(process.env.SPARTICUZ_MODULE && engine === 'chromium'){
     const module=require(process.env.SPARTICUZ_MODULE)
     const chromium=module.default||module
@@ -57,6 +58,16 @@ try {
     assert.equal(await camera.getByRole('link').count(),0)
   }
   await cleanCamera()
+  const view = await camera.boundingBox()
+  for (const rotation of [90,180,270,0]) {
+    await camera.getByRole('button',{name:/Girar 90/}).click()
+    await camera.getByRole('button',{name:new RegExp('actual '+rotation+'°')}).waitFor()
+    assert.deepEqual(await camera.boundingBox(),view)
+    assert((await camera.locator('img').getAttribute('style')).includes('rotate('+rotation+'deg)'))
+  }
+  await camera.getByRole('button',{name:/Ver imagen completa/}).click()
+  await camera.getByRole('button',{name:/Ampliar imagen/}).click()
+  console.log('PASS 0: giro en cuatro posiciones y ampliación dentro del visor')
   assert(!/Video Debian|C3 v|Arduino Mega/.test(await page.locator('header').innerText()))
   console.log('PASS 1 ('+engine+'): video continuo real y cámara sin rótulos técnicos')
   await page.route(/\/frames\?/,route=>route.fulfill({status:404,headers:{'Access-Control-Allow-Origin':'*'},body:'old camera'}))

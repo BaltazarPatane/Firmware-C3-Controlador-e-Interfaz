@@ -2,7 +2,7 @@ import type { ConsoleEntry, ConsoleOrigin, MessageDirection } from './printer-ty
 
 /** Presentation only: none of these decisions change printer communication. */
 export function isCriticalMarlinOutput(text: string): boolean {
-  return /(?:Error:|!!|ALARM:|Warning:|Printer halted|kill\(|Thermal Runaway|Heating failed|MINTEMP|MAXTEMP|resend:|rs N\d+|emergency stop|Unknown command)/i.test(text)
+  return /(?:Error:|Error\s+(?:en\s+(?:el\s+)?)?driver\b|!!|ALARM:|Warning:|Printer halted|kill\(|Thermal Runaway|Heating failed|MINTEMP|MAXTEMP|resend:|rs N\d+|emergency stop|Unknown command)/i.test(text)
 }
 export function visibleInNormalConsole(
   direction: MessageDirection, content: string, origin: ConsoleOrigin = 'operator',

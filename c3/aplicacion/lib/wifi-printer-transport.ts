@@ -34,7 +34,9 @@ export class WifiPrinterTransport implements JobPrinterTransport {
   private stopped = true
   private heartbeat: ReturnType<typeof setInterval> | null = null
   private retry: ReturnType<typeof setTimeout> | null = null
-  private lastRx = 0
+  private handshake: ReturnType<typeof setTimeout> | null = null
+  private lastStatus = 0
+  private openedAt = 0
   private lastReason = ''
   private reportedPaused = false
   private clientId = 0
@@ -81,8 +83,51 @@ export class WifiPrinterTransport implements JobPrinterTransport {
     this.pending.clear(); this.numbered = false; this.queue()
     this.reportedPaused = false
   }
+  private clearTimers() {
+    if (this.retry !== null) clearTimeout(this.retry)
+    if (this.heartbeat !== null) clearInterval(this.heartbeat)
+    if (this.handshake !== null) clearTimeout(this.handshake)
+    this.retry = null; this.heartbeat = null; this.handshake = null
+  }
+  private endSession(socket: WebSocket | null, reason?: string) {
+    if (socket !== this.socket) return
+    // Invalidate first. A browser can leave close() pending indefinitely.
+    this.socket = null
+    this.clearTimers()
+    this.lastStatus = 0; this.lastReason = ''; this.globalMovements = 0
+    if (socket) {
+      socket.onopen = socket.onclose = socket.onmessage = socket.onerror = null
+      try { socket.close() } catch { /* Already closed. */ }
+    }
+    if (reason) this.log('ERR', reason)
+    this.reset(this.stopped ? 'Interfaz desconectada' : 'Conexión WiFi perdida. Se descartaron las confirmaciones pendientes.')
+    this.setState('disconnected')
+    if (!this.stopped) this.retry = setTimeout(() => {
+      this.retry = null
+      if (!this.stopped) void this.connect()
+    }, 3000)
+  }
+  private ping(socket: WebSocket) {
+    if (this.socket !== socket) return
+    if (socket.readyState !== WebSocket.OPEN || Date.now() - this.lastStatus >= 12000) {
+      this.endSession(socket, 'Sin estado reciente de la C3. Reconectando sin repetir comandos.')
+      return
+    }
+    try { socket.send(JSON.stringify({ type: 'ping' })) }
+    catch { this.endSession(socket) }
+  }
+  foreground() {
+    if (this.stopped) return
+    const socket = this.socket
+    if (socket) {
+      if (socket.readyState === WebSocket.OPEN) this.ping(socket)
+      else if (socket.readyState !== 0 || Date.now() - this.openedAt >= 8000) this.endSession(socket)
+    }
+    if (!this.socket) void this.requestAndConnect()
+  }
   async connect(): Promise<void> {
     if (typeof window === 'undefined' || this.socket) return
+    this.clearTimers()
     this.stopped = false
     if (window.location.protocol === 'https:') {
       this.log('ERR', 'Abrí la dirección HTTP de la ESP para conectar por WiFi local.')
@@ -90,48 +135,37 @@ export class WifiPrinterTransport implements JobPrinterTransport {
       return
     }
     this.setState('connecting')
-    const socket = new WebSocket(`ws://${window.location.host}/ws`)
+    let socket: WebSocket
+    try { socket = new WebSocket(`ws://${window.location.host}/ws`) }
+    catch { this.endSession(null, 'No se pudo abrir el enlace con la C3.'); return }
     this.socket = socket
+    this.openedAt = Date.now()
+    this.handshake = setTimeout(() => this.endSession(socket, 'La C3 no abrió la conexión a tiempo.'), 8000)
     socket.onopen = () => {
       if (this.socket !== socket) return
-      this.lastRx = Date.now()
-      socket.send(JSON.stringify({ type: 'hello', protocol: 3 }))
+      if (this.handshake !== null) clearTimeout(this.handshake)
+      this.handshake = null
+      this.lastStatus = Date.now()
+      try { socket.send(JSON.stringify({ type: 'hello', protocol: 3 })) }
+      catch { this.endSession(socket); return }
       this.setState('waiting-marlin')
-      this.heartbeat = setInterval(() => {
-        if (this.socket !== socket || socket.readyState !== WebSocket.OPEN) return
-        if (Date.now() - this.lastRx > 10000) { socket.close(); return }
-        socket.send(JSON.stringify({ type: 'ping' }))
-      }, 2000)
+      this.heartbeat = setInterval(() => this.ping(socket), 2000)
     }
     socket.onmessage = (event) => {
       if (this.socket !== socket) return
-      this.lastRx = Date.now()
       try { this.receive(JSON.parse(String(event.data))) }
-      catch { this.log('ERR', 'Mensaje WiFi inválido'); socket.close() }
+      catch { this.endSession(socket, 'Mensaje WiFi inválido') }
     }
-    socket.onerror = () => { if (this.socket === socket) this.log('ERR', 'No se pudo abrir WiFi. Revisá la red o el límite de conexiones.') }
-    socket.onclose = () => {
-      if (this.socket !== socket) return
-      this.socket = null
-      if (this.heartbeat) clearInterval(this.heartbeat)
-      this.heartbeat = null
-      this.reset('Conexión WiFi perdida; comandos pendientes descartados')
-      this.setState('disconnected')
-      if (!this.stopped) this.retry = setTimeout(() => { this.retry = null; void this.connect() }, 3000)
-    }
+    socket.onerror = () => this.endSession(socket, 'Se perdió el enlace con la C3. Revisá la red o el límite de conexiones.')
+    socket.onclose = () => this.endSession(socket)
   }
   async requestAndConnect() {
-    if (this.retry) { clearTimeout(this.retry); this.retry = null }
+    if (this.socket && this.socket.readyState > WebSocket.OPEN) this.endSession(this.socket)
     await this.connect()
   }
   async disconnect() {
     this.stopped = true
-    if (this.retry) clearTimeout(this.retry)
-    if (this.heartbeat) clearInterval(this.heartbeat)
-    this.retry = null; this.heartbeat = null
-    const socket = this.socket; this.socket = null
-    socket?.close()
-    this.reset('Interfaz desconectada'); this.setState('disconnected')
+    this.endSession(this.socket)
   }
   sendCommand(text: string, meta: SendMeta = {}): Promise<void> {
     return this.submit(text, meta, false)
@@ -161,14 +195,14 @@ export class WifiPrinterTransport implements JobPrinterTransport {
       }
       pending.timer = setTimeout(() => {
         this.log('ERR', 'La ESP no confirmó la recepción; se interrumpe el enlace sin repetir comandos.')
-        this.socket?.close()
+        this.endSession(this.socket)
       }, 7000)
       this.pending.set(id, pending); this.queue()
       try {
         this.socket!.send(JSON.stringify({ type: 'command', id, text, job: false,
           ...(meta.consoleOrigin === 'internal' && { consoleSync: true }) }))
       }
-      catch { this.socket?.close(); this.reset('Fallo al enviar por WiFi') }
+      catch { this.endSession(this.socket, 'Fallo al enviar por WiFi') }
     })
   }
   sendMachineControl(action: 'pause' | 'resume'): Promise<void> {
@@ -177,10 +211,10 @@ export class WifiPrinterTransport implements JobPrinterTransport {
     if (action === 'pause' && this.state !== 'connected') return Promise.reject(new Error('Marlin todavía no está listo'))
     const id = ++this.id
     return new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => { this.log('ERR', 'La ESP no confirmó la solicitud de control'); this.socket?.close() }, 7000)
+      const timer = setTimeout(() => { this.log('ERR', 'La ESP no confirmó la solicitud de control'); this.endSession(this.socket) }, 7000)
       this.controls.set(id, { resolve, reject, timer })
       try { this.socket!.send(JSON.stringify({ type: 'control', id, action })) }
-      catch { this.reset('Fallo al solicitar el control compartido'); this.socket?.close() }
+      catch { this.endSession(this.socket, 'Fallo al solicitar el control compartido') }
     })
   }
   async sendBatch(commands: string[]): Promise<void> {
@@ -193,12 +227,12 @@ export class WifiPrinterTransport implements JobPrinterTransport {
     const receipts = texts.map((text) => new Promise<void>((resolve, reject) => {
       const id = ++this.id
       const pending: Pending = { text, meta: {}, written: false, line: null, accepted: resolve, rejected: reject, timer: null }
-      pending.timer = setTimeout(() => this.socket?.close(), 7000)
+      pending.timer = setTimeout(() => this.endSession(this.socket), 7000)
       this.pending.set(id, pending)
     }))
     const completion = Promise.all(receipts)
     try { this.socket.send(JSON.stringify({ type: 'batch', id: first, texts })) }
-    catch { this.reset('Fallo al enviar lote'); this.socket?.close() }
+    catch { this.endSession(this.socket, 'Fallo al enviar lote') }
     await completion
   }
   discardQueuedCommands() {
@@ -208,7 +242,8 @@ export class WifiPrinterTransport implements JobPrinterTransport {
     const type = message.type
     if (type === 'pong') return
     if (type === 'status') {
-      if (message.protocol !== 3) { this.log('ERR', 'Actualizá el firmware y la aplicación juntos (protocolo 3)'); this.socket?.close(); return }
+      if (message.protocol !== 3) { this.log('ERR', 'Actualizá el firmware y la aplicación juntos (protocolo 3)'); this.endSession(this.socket); return }
+      this.lastStatus = Date.now()
       const reason = typeof message.reason === 'string' ? message.reason : ''
       const generation = `${message.bootId}:${message.generation}`
       if (this.generation && this.generation !== generation) this.reset('Mega o ESP reiniciados; comandos pendientes descartados')
@@ -240,8 +275,8 @@ export class WifiPrinterTransport implements JobPrinterTransport {
       if (reason && reason !== this.lastReason) this.log('SYS', reason)
       this.lastReason = reason
       const position = typeof message.position === 'string' ? parsePositionReport(message.position) : null
-      if (position) this.emit({ kind: 'position', position })
-      this.emit({ kind: 'bridge', clients: Number(message.clients) || 1,
+      if (position && message.ready === true && !emergency) this.emit({ kind: 'position', position })
+      this.emit({ kind: 'bridge', version: typeof message.version === 'string' ? message.version : '', clients: Number(message.clients) || 1,
         phones: Number(message.phones) || 0, phoneLimit: Number(message.phoneLimit) || 0,
         cameraAssociated: message.cameraAssociated === true,
         cameraUrl: typeof message.cameraUrl === 'string' ? message.cameraUrl : '',
@@ -268,8 +303,8 @@ export class WifiPrinterTransport implements JobPrinterTransport {
     if (type === 'rx') {
       this.log('RX', text, origin)
       const position = parsePositionReport(text)
-      if (position) this.emit({ kind: 'position', position })
-      if (/^Error:/i.test(text)) this.emit({ kind: 'machineState', state: 'error' })
+      if (position && this.state === 'connected') this.emit({ kind: 'position', position })
+      if (/^Error(?::|\s+(?:en\s+(?:el\s+)?)?driver\b)/i.test(text)) this.emit({ kind: 'machineState', state: 'error' })
       return
     }
     const id = typeof message.id === 'number' ? message.id : -1
@@ -307,7 +342,7 @@ export class WifiPrinterTransport implements JobPrinterTransport {
       pending.rejected(error); pending.ackRejected?.(error); this.queue()
       if (type === 'rejected') {
         this.log('ERR', error.message)
-        if (pending.meta.jobTag) { this.socket?.send(JSON.stringify({ type: 'discard' })); this.socket?.close() }
+        if (pending.meta.jobTag) { this.socket?.send(JSON.stringify({ type: 'discard' })); this.endSession(this.socket) }
       }
     }
   }

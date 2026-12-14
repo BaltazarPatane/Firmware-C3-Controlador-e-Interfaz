@@ -1,5 +1,6 @@
 'use client'
 
+import { usePrinter } from '@/lib/printer-store'
 import { cn } from '@/lib/utils'
 import {
   CONNECTION_LABELS,
@@ -29,6 +30,8 @@ export function ConnectionStatus({
    */
   onConnect?: () => void
 }) {
+  const { mode } = usePrinter()
+  const fault = mode === 'wifi' && connection === 'error'
   const dot = (
     <span
       className={cn('size-2.5 shrink-0 rounded-full', CONNECTION_DOT[connection])}
@@ -36,11 +39,11 @@ export function ConnectionStatus({
     />
   )
   const label = (
-    <span className="text-sm font-medium">{CONNECTION_LABELS[connection]}</span>
+    <span className="text-sm font-medium">{fault ? 'C3 conectada · error de Marlin' : CONNECTION_LABELS[connection]}</span>
   )
 
   // Interactive only when a handler is given and we are not already connected.
-  if (onConnect && connection !== 'connected') {
+  if (onConnect && !fault && connection !== 'connected') {
     return (
       <button
         type="button"

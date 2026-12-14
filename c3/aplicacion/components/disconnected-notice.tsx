@@ -9,11 +9,17 @@ export function DisconnectedNotice() {
   const [published, setPublished] = useState(false)
   useEffect(() => { setPublished(window.location.protocol === 'https:' && mode === 'wifi') }, [mode])
   if (connection === 'connected' || emergencyStopActive) return null
+  const platform = mode === 'wifi'
+  const fault = platform && connection === 'error'
+  const message = connection === 'connecting' ? 'Conectando…'
+    : connection === 'waiting-marlin' ? (platform ? 'C3 conectada. Esperando respuesta de Marlin.' : 'Esperando respuesta de Marlin.')
+    : fault ? 'C3 conectada. Revisá el error de Marlin en Consola.'
+    : platform ? 'Sin conexión con la C3. Tocá para reintentar.' : 'Sin conexión USB. Tocá para conectar.'
   return (
     <div role="status" className="flex flex-col gap-2 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
-      <button type="button" className="flex items-center gap-2 text-left" onClick={() => { void connectPrinter() }} disabled={connection === 'connecting' || connection === 'waiting-marlin'}>
+      <button type="button" className="flex items-center gap-2 text-left" onClick={() => { void connectPrinter() }} disabled={fault || connection === 'connecting' || connection === 'waiting-marlin'}>
         <WifiOff className="size-4 shrink-0" aria-hidden="true" />
-        <span>{connection === 'waiting-marlin' ? 'WiFi conectado. Esperando que Marlin confirme la comunicación; ver Consola.' : connection === 'connecting' ? 'Conectando…' : `Sin conexión ${mode === 'wifi' ? 'WiFi' : 'USB'} con la máquina. Tocar para conectar.`}</span>
+        <span>{message}</span>
       </button>
       {published && (
         <div className="flex flex-col gap-2">

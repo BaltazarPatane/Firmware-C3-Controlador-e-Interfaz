@@ -1,0 +1,6 @@
+{
+  "bootloader.bin": "efdda30e85d388a8933a187946b80c98a12f8e608741c0393a1b85f8be204ee9",
+  "partition-table.bin": "36f877cc614ba344b244a5886e9c9701f9d000cb3b726f686b3fa899fead3599",
+  "esp32c3_marlin_wifi.bin": "21e9b9fc634f7cda7cb059971c502384d7d3b91209fe721d8f737d2886b8d5e9",
+  "web.bin": "47a41b77bf49d35a43cf943ff260c1b6d30dad1a6ada669aa4bb5d6a414e9bcf"
+}

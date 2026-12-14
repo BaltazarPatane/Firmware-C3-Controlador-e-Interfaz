@@ -24,7 +24,7 @@ inline cJSON *makeMessage(const Core &core, const Event &event, uint32_t client,
     cJSON_AddNumberToObject(json, "line", event.line);
   if (event.type == "status") {
     cJSON_AddNumberToObject(json, "protocol", 3);
-    cJSON_AddStringToObject(json, "version", "4.1.3-direct");
+    cJSON_AddStringToObject(json, "version", "4.1.5-direct");
     cJSON_AddBoolToObject(json, "machineControls", true);
     cJSON_AddBoolToObject(json, "fileJobs", false);
     cJSON_AddNumberToObject(json, "phones", network.phones);

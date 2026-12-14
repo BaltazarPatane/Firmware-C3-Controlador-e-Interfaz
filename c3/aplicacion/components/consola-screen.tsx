@@ -64,7 +64,7 @@ export function ConsolaScreen() {
         </div>
       </div>
 
-      {mode === 'wifi' && linkDetail && <p className="border-b border-border px-3 py-1 text-[10px] text-muted-foreground">C3 v2.1 · {linkDetail}</p>}
+      {mode === 'wifi' && linkDetail && <p className="border-b border-border px-3 py-1 text-[10px] text-muted-foreground">{linkDetail}</p>}
       {/* Output */}
       <div className="min-h-0 flex-1">
         <ConsoleView
